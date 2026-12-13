@@ -37,7 +37,7 @@ public sealed class GameManager
         javaDirectory = Path.Combine(root, "java");
         http = new HttpClient(new MinecraftMirrorHandler()) { Timeout = TimeSpan.FromMinutes(3) };
         var parameters = MinecraftLauncherParameters.CreateDefault(new MinecraftPath(gameDirectory), http);
-        parameters.GameInstaller = new AdaptiveGameInstaller(http, MinecraftMirrorHandler.GetOfficialLibraryUrl);
+        parameters.GameInstaller = new AdaptiveGameInstaller(http, MinecraftMirrorHandler.GetAlternateUrl);
         versionLoader = new LaunchVersionLoader(parameters.VersionLoader!, new LocalJsonVersionLoader(parameters.MinecraftPath!));
         parameters.VersionLoader = versionLoader;
         var extractors = parameters.FileExtractors!;
@@ -154,7 +154,8 @@ public sealed class GameManager
         var javaProgress = progress is null ? null : new SyncProgress<double>(fraction =>
             progress.Report(new LaunchProgress { Stage = "Preparing Java", Fraction = fraction }));
         var staging = new AdoptiumJavaRuntimeManager(http, stagingRoot, AdoptiumJavaRuntimeManager.DetectOs(),
-            AdoptiumJavaRuntimeManager.DetectArch(), systemProbe: null, downloadProgress: details);
+            AdoptiumJavaRuntimeManager.DetectArch(), systemProbe: null, downloadProgress: details,
+            resumeDirectory: Path.Combine(javaDirectory, ".downloads"));
         try
         {
             var executable = await staging.EnsureRuntimeAsync(requirement, javaProgress, ct);

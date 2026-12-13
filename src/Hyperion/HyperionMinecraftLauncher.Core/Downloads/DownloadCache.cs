@@ -11,6 +11,7 @@ public sealed class DownloadCache(string directory)
         CancellationToken cancellationToken)
     {
         var missing = new List<DownloadFile>();
+        var partials = new HashSet<string>();
         long restoredBytes = 0;
         var knownTotal = files.All(file => file.Size.HasValue) ? files.Sum(file => file.Size!.Value) : (long?)null;
         progress?.Report(new DownloadProgress(0, knownTotal, 0));
@@ -20,7 +21,8 @@ public sealed class DownloadCache(string directory)
             var restored = await RestoreAsync(file, cancellationToken).ConfigureAwait(false);
             if (restored is null)
             {
-                missing.Add(file);
+                missing.Add(CachePath(file) is { } path && partials.Add(path)
+                    ? file with { ResumePath = path + ".part" } : file);
                 continue;
             }
             restoredBytes += restored.Value;

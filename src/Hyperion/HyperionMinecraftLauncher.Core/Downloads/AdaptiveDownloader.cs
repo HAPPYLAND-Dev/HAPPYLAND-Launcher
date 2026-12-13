@@ -22,6 +22,7 @@ public sealed class AdaptiveDownloader(HttpClient http)
         CancellationToken cancellationToken = default)
     {
         using var batch = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var sources = new DownloadSources(http, batch.Token);
         var gate = new object();
         var changed = NewSignal();
         // Start unknown-size and larger files early to reduce the download tail.
@@ -57,16 +58,47 @@ public sealed class AdaptiveDownloader(HttpClient http)
             var ct = file.Cancellation.Token;
             if (segment.Initial)
             {
-                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(file.Request.Path))!);
-                file.Handle = File.OpenHandle(file.TemporaryPath, FileMode.Create, FileAccess.Write,
+                if (file.Urls is null)
+                {
+                    string[] urls = file.Request.Mirrors is { Count: > 0 } mirrors
+                        ? mirrors.Prepend(file.Request.Url).Distinct().ToArray() : [file.Request.Url];
+                    file.Urls = await sources.OrderAsync(urls).ConfigureAwait(false);
+                }
+                ct.ThrowIfCancellationRequested();
+                if (file.Request.Size is null or >= 256 * 1024)
+                    file.Checkpoint = new DownloadCheckpoint(file.TemporaryPath, file.Request, file.Url);
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file.Request.Path))!);
+                if (file.Request.ResumePath is not null)
+                    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file.TemporaryPath))!);
+                file.Handle = File.OpenHandle(file.TemporaryPath, FileMode.OpenOrCreate, FileAccess.Write,
                     FileShare.None, FileOptions.Asynchronous | FileOptions.RandomAccess);
+                if (file.Checkpoint is { } checkpoint && !file.Sequential &&
+                    checkpoint.Restore(file.Handle, out var size, out var validator, out var missing))
+                {
+                    lock (gate)
+                    {
+                        file.Restored = true;
+                        file.Length = size;
+                        file.Validator = validator;
+                        file.Downloaded = size - missing.Sum(part => part.End - part.Start);
+                        // Validate the first range before scheduling the rest (If-Range may return 200).
+                        if (missing.Count == 0) return;
+                        segment.Resume(missing[0]);
+                        foreach (var part in missing.Skip(1)) file.Pending.Add(new Segment(part.Start, part.End, false));
+                    }
+                }
+                else
+                {
+                    file.Checkpoint?.Clear();
+                    if (RandomAccess.GetLength(file.Handle) != 0) RandomAccess.SetLength(file.Handle, 0);
+                }
             }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(http.Timeout);
-            var useFallback = !segment.Initial && file.UseRangeFallback;
-            using var request = new HttpRequestMessage(HttpMethod.Get, useFallback ? file.Request.RangeFallbackUrl : file.Url);
-            if (useFallback) request.Options.Set(DownloadFile.BypassMirror, true);
+            var idle = file.HasAlternative ? TimeSpan.FromSeconds(8) : TimeSpan.FromSeconds(30);
+            timeout.CancelAfter(idle);
+            using var request = new HttpRequestMessage(HttpMethod.Get, file.Url);
+            if (file.Urls!.Length > 1) request.Options.Set(DownloadFile.BypassMirror, true);
             request.Headers.AcceptEncoding.ParseAdd("identity");
             if (!file.Sequential)
             {
@@ -82,7 +114,8 @@ public sealed class AdaptiveDownloader(HttpClient http)
             response.EnsureSuccessStatusCode();
             var range = response.Content.Headers.ContentRange;
             var partial = response.StatusCode == HttpStatusCode.PartialContent;
-            if (!segment.Initial && !partial) throw new RangeUnavailableException();
+            if (!segment.Initial && (!partial || (file.Request.Hash is null && file.Validator?.EntityTag is { } expected &&
+                response.Headers.ETag is { } actual && !actual.Equals(expected)))) throw new RangeUnavailableException();
             if (partial && (range?.Unit != "bytes" || range.From != segment.Start ||
                 range.Length is not > 0 || range.To != (segment.RequestEnd ?? range.Length) - 1 ||
                 (response.Content.Headers.ContentLength is { } contentLength && contentLength != range.To - range.From + 1)))
@@ -100,11 +133,18 @@ public sealed class AdaptiveDownloader(HttpClient http)
                     file.Length = length ?? file.Length;
                     segment.End = file.Length ?? long.MaxValue;
                     file.CanSplit = partial && !file.Sequential;
-                    file.UseRangeFallback = partial && file.Request.RangeFallbackUrl is not null &&
-                        request.Options.TryGetValue(DownloadFile.BypassMirror, out var usedOfficial) && usedOfficial;
                     var etag = response.Headers.ETag;
                     file.Validator = etag is { IsWeak: false } ? new RangeConditionHeaderValue(etag)
                         : response.Content.Headers.LastModified is { } modified ? new RangeConditionHeaderValue(modified) : null;
+                    if (file.CanSplit && (file.Request.Hash is not null || file.Validator?.EntityTag is not null))
+                        file.Checkpoint?.Begin(file.Length!.Value, file.Validator);
+                    else
+                        file.Checkpoint = null;
+                    Signal();
+                }
+                else if (!file.CanSplit)
+                {
+                    file.CanSplit = true;
                     Signal();
                 }
             }
@@ -132,7 +172,7 @@ public sealed class AdaptiveDownloader(HttpClient http)
                 if (count == 0) break;
                 while (count > 0)
                 {
-                    timeout.CancelAfter(http.Timeout);
+                    timeout.CancelAfter(idle);
                     var read = await input.ReadAsync(buffer.AsMemory(0, count), timeout.Token).ConfigureAwait(false);
                     if (read == 0)
                     {
@@ -140,12 +180,14 @@ public sealed class AdaptiveDownloader(HttpClient http)
                         break;
                     }
                     await RandomAccess.WriteAsync(file.Handle!, buffer.AsMemory(0, read), offset, timeout.Token).ConfigureAwait(false);
+                    file.Checkpoint?.Record(file.Handle!, offset, offset + read);
                     offset += read;
                     count -= read;
                     lock (gate)
                     {
                         file.Downloaded += read;
                         transferredBytes += read;
+                        if (file.HasAlternative && file.Downloaded != file.Length && file.IsSlow(read)) throw new SlowDownloadException();
                         Report();
                     }
                 }
@@ -168,9 +210,15 @@ public sealed class AdaptiveDownloader(HttpClient http)
                 var digest = await CryptographicOperations.HashDataAsync(
                     file.Request.HashAlgorithm ?? HashAlgorithmName.SHA1, input, ct).ConfigureAwait(false);
                 if (!string.Equals(Convert.ToHexString(digest), expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    input.Close();
+                    file.Checkpoint?.Clear();
+                    File.Delete(file.TemporaryPath);
                     throw new InvalidDataException($"Checksum mismatch for {file.Request.Path}.");
+                }
             }
             ct.ThrowIfCancellationRequested();
+            file.Checkpoint?.Clear();
             File.Move(file.TemporaryPath, file.Request.Path, overwrite: true);
             if (fileCompleted is not null) await fileCompleted(file.Request, ct).ConfigureAwait(false);
         }
@@ -218,18 +266,27 @@ public sealed class AdaptiveDownloader(HttpClient http)
                     if (file.Error is { } failure)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        var preserve = failure is HttpRequestException or HttpIOException or EndOfStreamException
+                            or SlowDownloadException or OperationCanceledException;
                         if (failure is RangeUnavailableException && !file.Sequential)
                             file.Sequential = true;
-                        else if (file.UseRangeFallback && failure is (HttpRequestException or InvalidDataException or EndOfStreamException or OperationCanceledException))
-                            file.Sequential = true;
-                        else if ((failure is HttpRequestException or InvalidDataException or EndOfStreamException or OperationCanceledException) &&
-                                 file.UrlIndex < (file.Request.Mirrors?.Count ?? 0))
+                        else if ((preserve || failure is InvalidDataException) && file.HasAlternative)
                         {
+                            sources.Penalize(file.Url);
                             file.UrlIndex++;
                             file.Sequential = false;
                         }
+                        else if ((preserve || failure is InvalidDataException) && !file.Retried && segment is not null
+                                 && failure is not HttpRequestException { StatusCode: >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError })
+                            file.Retried = true;
+                        else if (failure is InvalidDataException && file.Restored && !file.Retried)
+                            file.Retried = true;
                         else
+                        {
+                            if (failure is InvalidDataException) file.Close(false);
                             ExceptionDispatchInfo.Capture(failure).Throw();
+                        }
+                        file.Close(preserve);
                         lock (gate)
                         {
                             file.Reset(batch.Token);
@@ -294,13 +351,21 @@ public sealed class AdaptiveDownloader(HttpClient http)
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private sealed class SlowDownloadException : IOException;
     private sealed class RangeUnavailableException : Exception;
 
     private sealed class Segment(long start, long? end, bool initial)
     {
-        public long Start { get; } = start;
-        public long? RequestEnd { get; } = end;
-        public bool Initial { get; } = initial;
+        public long Start { get; private set; } = start;
+        public long? RequestEnd { get; private set; } = end;
+        public bool Initial { get; private set; } = initial;
+        public void Resume(DownloadCheckpoint.Interval gap)
+        {
+            Start = Next = gap.Start;
+            RequestEnd = End = gap.End;
+            Initial = false;
+        }
+
         public bool Yielded;
         public long Next = start;
         public long End = end ?? long.MaxValue;
@@ -309,15 +374,36 @@ public sealed class AdaptiveDownloader(HttpClient http)
     private sealed class Transfer(DownloadFile request, CancellationToken token) : IDisposable
     {
         public DownloadFile Request { get; } = request;
-        public string TemporaryPath { get; } = request.Path + "." + Guid.NewGuid().ToString("N") + ".part";
-        public string Url => UrlIndex == 0 ? Request.Url : Request.Mirrors![UrlIndex - 1];
+        public string TemporaryPath { get; } = request.PartPath;
+        public string[]? Urls;
+        public string Url => Urls![UrlIndex];
+        public bool HasAlternative => Urls is not null && UrlIndex + 1 < Urls.Length;
+        public bool Retried;
+        public bool Restored;
+        public DownloadCheckpoint? Checkpoint;
+
+        private long windowStart;
+        private long windowBytes;
+
+        // Measure the whole file, not individual connections sharing its bandwidth.
+        public bool IsSlow(int bytes)
+        {
+            if (windowStart == 0) windowStart = Stopwatch.GetTimestamp();
+            windowBytes += bytes;
+            var elapsed = Stopwatch.GetElapsedTime(windowStart).TotalSeconds;
+            if (elapsed < 8) return false;
+            var slow = windowBytes / elapsed < 64 * 1024;
+            windowStart = Stopwatch.GetTimestamp();
+            windowBytes = 0;
+            return slow;
+        }
+
         public int UrlIndex;
         public bool Sequential;
         public bool Started;
         public bool Finishing;
         public bool Done;
         public bool CanSplit;
-        public bool UseRangeFallback;
         public long? Length = request.Size;
         public long Downloaded;
         public SafeFileHandle? Handle;
@@ -329,24 +415,41 @@ public sealed class AdaptiveDownloader(HttpClient http)
 
         public void Reset(CancellationToken token)
         {
-            Handle?.Dispose();
-            Handle = null;
-            File.Delete(TemporaryPath);
             Cancellation.Dispose();
             Cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
-            Started = Finishing = CanSplit = UseRangeFallback = false;
+            Started = Finishing = CanSplit = Restored = false;
             Error = null;
             Length = Request.Size;
-            Downloaded = 0;
+            Downloaded = windowBytes = windowStart = 0;
             Validator = null;
+            Checkpoint = null;
             Pending.Clear();
+        }
+
+        public void Close(bool preserve)
+        {
+            if (Handle is null) return;
+            try
+            {
+                if (preserve && Checkpoint is not null && Downloaded > 0)
+                {
+                    Checkpoint.Save(Handle);
+                    return;
+                }
+                Checkpoint?.Clear();
+            }
+            finally
+            {
+                Handle.Dispose();
+                Handle = null;
+            }
+            File.Delete(TemporaryPath);
         }
 
         public void Dispose()
         {
-            Handle?.Dispose();
             Cancellation.Dispose();
-            if (File.Exists(TemporaryPath)) File.Delete(TemporaryPath);
+            Close(true);
         }
     }
 }

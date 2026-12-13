@@ -6,13 +6,13 @@ namespace TechTeaStudio.HyperionMinecraftLauncher.Core.Downloads;
 public sealed class AdaptiveGameInstaller : GameInstallerBase
 {
     private readonly AdaptiveDownloader downloader;
-    private readonly Func<string, string?>? rangeFallback;
+    private readonly Func<string, string?>? alternateUrl;
     public IProgress<DownloadProgress>? DetailedProgress { get; set; }
 
-    public AdaptiveGameInstaller(HttpClient http, Func<string, string?>? rangeFallback = null) : base(http)
+    public AdaptiveGameInstaller(HttpClient http, Func<string, string?>? alternateUrl = null) : base(http)
     {
         downloader = new AdaptiveDownloader(http);
-        this.rangeFallback = rangeFallback;
+        this.alternateUrl = alternateUrl;
     }
 
     protected override async ValueTask Install(IEnumerable<GameFile> gameFiles, CancellationToken cancellationToken)
@@ -31,7 +31,7 @@ public sealed class AdaptiveGameInstaller : GameInstallerBase
                 if (NeedUpdate(file))
                     pending.Add(new DownloadFile(file.Url!, file.Path!, file.Size > 0 ? file.Size : null,
                         string.IsNullOrEmpty(file.Hash) ? null : file.Hash,
-                        RangeFallbackUrl: rangeFallback?.Invoke(file.Url!)), file);
+                        Mirrors: alternateUrl?.Invoke(file.Url!) is { } other ? [other] : null), file);
                 else
                 {
                     await file.ExecuteUpdateTask(cancellationToken).ConfigureAwait(false);

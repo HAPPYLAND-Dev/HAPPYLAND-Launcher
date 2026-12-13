@@ -27,6 +27,7 @@ public sealed class AdoptiumJavaRuntimeManager : IJavaRuntimeManager
 {
     private readonly HttpClient _http;
     private readonly string _rootDirectory;
+    private readonly string? _resumeDirectory;
     private readonly string _os;
     private readonly string _arch;
     private readonly ISystemJavaProbe? _systemProbe;
@@ -56,7 +57,7 @@ public sealed class AdoptiumJavaRuntimeManager : IJavaRuntimeManager
     /// PATH, or a well-known install dir is preferred over a fresh download.
     /// </summary>
     public AdoptiumJavaRuntimeManager(HttpClient http, string rootDirectory, string os, string arch, ISystemJavaProbe? systemProbe,
-        IProgress<DownloadProgress>? downloadProgress = null)
+        IProgress<DownloadProgress>? downloadProgress = null, string? resumeDirectory = null)
     {
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _rootDirectory = !string.IsNullOrWhiteSpace(rootDirectory)
@@ -66,6 +67,7 @@ public sealed class AdoptiumJavaRuntimeManager : IJavaRuntimeManager
         _arch = !string.IsNullOrWhiteSpace(arch) ? arch : throw new ArgumentException("arch is required", nameof(arch));
         _systemProbe = systemProbe;
         _downloadProgress = downloadProgress;
+        _resumeDirectory = resumeDirectory;
     }
 
     /// <summary>Resolve the platform default cache root: <c>%LOCALAPPDATA%/HyperionMinecraftLauncher/java</c>.</summary>
@@ -220,7 +222,9 @@ public sealed class AdoptiumJavaRuntimeManager : IJavaRuntimeManager
             if (_downloadProgress is null && progress is not null && value.TotalBytes is > 0)
                 progress.Report(Math.Min(0.95, (double)value.DownloadedBytes / value.TotalBytes.Value * 0.95));
         });
-        await new AdaptiveDownloader(_http).DownloadAsync(new DownloadFile(url, destination),
+        var resume = _resumeDirectory is null ? null : Path.Combine(_resumeDirectory,
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(url))) + ".part");
+        await new AdaptiveDownloader(_http).DownloadAsync(new DownloadFile(url, destination, ResumePath: resume),
             downloadProgress, cancellationToken).ConfigureAwait(false);
     }
 

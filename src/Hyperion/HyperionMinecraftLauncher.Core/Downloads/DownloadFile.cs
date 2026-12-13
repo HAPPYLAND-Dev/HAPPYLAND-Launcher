@@ -9,7 +9,8 @@ public sealed record DownloadFile(
     string? Hash = null,
     HashAlgorithmName? HashAlgorithm = null,
     IReadOnlyList<string>? Mirrors = null,
-    string? RangeFallbackUrl = null)
+    string? ResumePath = null)
 {
+    internal string PartPath => ResumePath ?? Path + ".happyland.part";
     public static readonly HttpRequestOptionsKey<bool> BypassMirror = new("Happyland.BypassMirror");
 }

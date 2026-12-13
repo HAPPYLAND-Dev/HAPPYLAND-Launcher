@@ -73,11 +73,9 @@ public sealed class MinecraftMirrorHandler : DelegatingHandler
         return path is null ? null : new Uri("https://bmclapi2.bangbang93.com" + path);
     }
 
-    public static string? GetOfficialLibraryUrl(string url)
+    public static string? GetAlternateUrl(string url)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
-        var official = string.Equals(uri.Host, "libraries.minecraft.net", StringComparison.OrdinalIgnoreCase) ? uri : GetOfficial(uri);
-        return official is not null && string.Equals(official.Host, "libraries.minecraft.net", StringComparison.OrdinalIgnoreCase)
-            ? official.AbsoluteUri : null;
+        return (GetOfficial(uri) ?? GetMirror(uri))?.AbsoluteUri;
     }
 }
